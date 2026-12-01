@@ -16,18 +16,20 @@ import numpy as np
 import xarray as xr
 
 
-def validate_tensorflow() -> None:
+def validate_tensorflow() -> bool:
     """
     Check TensorFlow availability and version.
 
-    Raises
-    ------
-    ImportError
-        If TensorFlow is not installed or version is < 2.0.
+    Returns
+    -------
+    bool
+        True if TensorFlow >= 2.0 is available, False otherwise.
 
     Examples
     --------
-    >>> validate_tensorflow()  # Passes if TensorFlow >= 2.0 installed
+    >>> has_tf = validate_tensorflow()
+    >>> if has_tf:
+    ...     print("TensorFlow is available")
     """
     try:
         import tensorflow as tf
@@ -36,19 +38,14 @@ def validate_tensorflow() -> None:
         major_version = int(version.split(".")[0])
 
         if major_version < 2:
-            raise ImportError(
+            warnings.warn(
                 f"TensorFlow 2.0+ required, found version {version}.\n"
-                "Upgrade with: conda install -c conda-forge 'tensorflow>=2'\n"
-                "Or: pip install 'tensorflow>=2.0'"
+                "Upgrade with: conda install -c conda-forge 'tensorflow>=2'"
             )
-    except ImportError as e:
-        raise ImportError(
-            "TensorFlow 2.0+ is required for blocking detection.\n"
-            "Install with:\n"
-            "  conda install -c conda-forge 'tensorflow>=2'\n"
-            "Or:\n"
-            "  pip install 'pcmdi_metrics[blocking]'"
-        ) from e
+            return False
+        return True
+    except ImportError:
+        return False
 
 
 def get_model_path(model_path: Optional[str] = None) -> str:
