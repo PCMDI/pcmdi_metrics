@@ -230,8 +230,74 @@ def detect_blocking(
     if verbose:
         print("Loading pre-trained model...")
     model_file = get_model_path(model_path)
+
+    # Custom objects for model loading (compatibility handling)
     dependencies = {"jaccard_distance": jaccard_distance}
-    head_model = keras.models.load_model(model_file, custom_objects=dependencies)
+
+    # Handle TensorFlow version compatibility for Conv2DTranspose 'groups' parameter
+    # Older TF versions used 'groups', newer versions don't support it
+    try:
+        head_model = keras.models.load_model(model_file, custom_objects=dependencies)
+    except TypeError as e:
+        if "groups" in str(e) and "Conv2DTranspose" in str(e):
+            # Strip unsupported 'groups' parameter from model config
+            import json
+            import shutil
+            import tempfile
+
+            import h5py
+
+            if verbose:
+                print("  Applying TensorFlow compatibility fix for model file...")
+
+            # Create temporary file to fix model config
+            with tempfile.NamedTemporaryFile(suffix=".h5", delete=False) as tmp_file:
+                tmp_path = tmp_file.name
+
+            try:
+                # Copy and fix the model file
+                shutil.copy2(model_file, tmp_path)
+
+                with h5py.File(tmp_path, "r+") as f:
+                    # Get model config
+                    if "model_config" in f.attrs:
+                        config_str = f.attrs["model_config"]
+                        if isinstance(config_str, bytes):
+                            config_str = config_str.decode("utf-8")
+                        config = json.loads(config_str)
+
+                        # Remove 'groups' parameter from all Conv2DTranspose layers
+                        def remove_groups(obj):
+                            if isinstance(obj, dict):
+                                if obj.get("class_name") == "Conv2DTranspose":
+                                    if "config" in obj and "groups" in obj["config"]:
+                                        del obj["config"]["groups"]
+                                for value in obj.values():
+                                    remove_groups(value)
+                            elif isinstance(obj, list):
+                                for item in obj:
+                                    remove_groups(item)
+
+                        remove_groups(config)
+
+                        # Write back fixed config
+                        config_str = json.dumps(config)
+                        del f.attrs["model_config"]
+                        f.attrs["model_config"] = config_str
+
+                # Load from fixed file
+                head_model = keras.models.load_model(
+                    tmp_path, custom_objects=dependencies
+                )
+            finally:
+                # Clean up temporary file
+                import os
+
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+        else:
+            raise
+
     if verbose:
         print("Preprocessing and model loading done")
 
