@@ -236,7 +236,7 @@ def detect_blocking(
 
     # Handle TensorFlow version compatibility for Conv2DTranspose 'groups' parameter
     # Older TF versions used 'groups', newer versions don't support it
-    # Use a compatibility wrapper that accepts and ignores the parameter
+    # Monkey-patch Conv2DTranspose temporarily to accept and ignore the parameter
     try:
         head_model = keras.models.load_model(model_file, custom_objects=dependencies)
     except (TypeError, ValueError) as e:
@@ -247,27 +247,36 @@ def detect_blocking(
             if verbose:
                 print("  Applying TensorFlow compatibility fix for model loading...")
 
-            # Create a wrapper class that accepts 'groups' but ignores it
-            from keras.layers import Conv2DTranspose as OriginalConv2DTranspose
+            # Monkey-patch approach: temporarily replace Conv2DTranspose
+            import keras.layers
 
-            class Conv2DTransposeCompat(OriginalConv2DTranspose):
-                """Compatibility wrapper for Conv2DTranspose that ignores 'groups' parameter."""
+            # Save original class
+            OriginalConv2DTranspose = keras.layers.Conv2DTranspose
 
+            # Create patched version that accepts and discards 'groups'
+            class PatchedConv2DTranspose(OriginalConv2DTranspose):
                 def __init__(self, *args, **kwargs):
-                    # Remove 'groups' parameter if present (not supported in newer TF)
+                    # Remove 'groups' parameter if present
                     kwargs.pop("groups", None)
                     super().__init__(*args, **kwargs)
 
-            # Add to custom objects
-            compat_dependencies = {
-                "jaccard_distance": jaccard_distance,
-                "Conv2DTranspose": Conv2DTransposeCompat,
-            }
+            try:
+                # Replace in module
+                keras.layers.Conv2DTranspose = PatchedConv2DTranspose
 
-            # Try loading again with compatibility layer
-            head_model = keras.models.load_model(
-                model_file, custom_objects=compat_dependencies
-            )
+                # Also need to replace in convolutional submodule
+                import keras.layers.convolutional
+
+                keras.layers.convolutional.Conv2DTranspose = PatchedConv2DTranspose
+
+                # Load model with patched class
+                head_model = keras.models.load_model(
+                    model_file, custom_objects=dependencies
+                )
+            finally:
+                # Restore original class
+                keras.layers.Conv2DTranspose = OriginalConv2DTranspose
+                keras.layers.convolutional.Conv2DTranspose = OriginalConv2DTranspose
         else:
             raise
 
