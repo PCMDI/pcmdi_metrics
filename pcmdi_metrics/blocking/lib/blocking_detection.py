@@ -236,65 +236,38 @@ def detect_blocking(
 
     # Handle TensorFlow version compatibility for Conv2DTranspose 'groups' parameter
     # Older TF versions used 'groups', newer versions don't support it
+    # Use a compatibility wrapper that accepts and ignores the parameter
     try:
         head_model = keras.models.load_model(model_file, custom_objects=dependencies)
-    except TypeError as e:
-        if "groups" in str(e) and "Conv2DTranspose" in str(e):
-            # Strip unsupported 'groups' parameter from model config
-            import json
-            import shutil
-            import tempfile
-
-            import h5py
-
+    except (TypeError, ValueError) as e:
+        error_str = str(e)
+        if ("groups" in error_str or "disconnected nodes" in error_str) and (
+            "Conv2DTranspose" in error_str or "Functional model" in error_str
+        ):
             if verbose:
-                print("  Applying TensorFlow compatibility fix for model file...")
+                print("  Applying TensorFlow compatibility fix for model loading...")
 
-            # Create temporary file to fix model config
-            with tempfile.NamedTemporaryFile(suffix=".h5", delete=False) as tmp_file:
-                tmp_path = tmp_file.name
+            # Create a wrapper class that accepts 'groups' but ignores it
+            from keras.layers import Conv2DTranspose as OriginalConv2DTranspose
 
-            try:
-                # Copy and fix the model file
-                shutil.copy2(model_file, tmp_path)
+            class Conv2DTransposeCompat(OriginalConv2DTranspose):
+                """Compatibility wrapper for Conv2DTranspose that ignores 'groups' parameter."""
 
-                with h5py.File(tmp_path, "r+") as f:
-                    # Get model config
-                    if "model_config" in f.attrs:
-                        config_str = f.attrs["model_config"]
-                        if isinstance(config_str, bytes):
-                            config_str = config_str.decode("utf-8")
-                        config = json.loads(config_str)
+                def __init__(self, *args, **kwargs):
+                    # Remove 'groups' parameter if present (not supported in newer TF)
+                    kwargs.pop("groups", None)
+                    super().__init__(*args, **kwargs)
 
-                        # Remove 'groups' parameter from all Conv2DTranspose layers
-                        def remove_groups(obj):
-                            if isinstance(obj, dict):
-                                if obj.get("class_name") == "Conv2DTranspose":
-                                    if "config" in obj and "groups" in obj["config"]:
-                                        del obj["config"]["groups"]
-                                for value in obj.values():
-                                    remove_groups(value)
-                            elif isinstance(obj, list):
-                                for item in obj:
-                                    remove_groups(item)
+            # Add to custom objects
+            compat_dependencies = {
+                "jaccard_distance": jaccard_distance,
+                "Conv2DTranspose": Conv2DTransposeCompat,
+            }
 
-                        remove_groups(config)
-
-                        # Write back fixed config
-                        config_str = json.dumps(config)
-                        del f.attrs["model_config"]
-                        f.attrs["model_config"] = config_str
-
-                # Load from fixed file
-                head_model = keras.models.load_model(
-                    tmp_path, custom_objects=dependencies
-                )
-            finally:
-                # Clean up temporary file
-                import os
-
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
+            # Try loading again with compatibility layer
+            head_model = keras.models.load_model(
+                model_file, custom_objects=compat_dependencies
+            )
         else:
             raise
 
