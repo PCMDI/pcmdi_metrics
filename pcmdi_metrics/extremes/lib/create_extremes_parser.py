@@ -299,4 +299,17 @@ def create_extremes_parser():
         "2 = no normalization",
     )
 
+    parser.add_argument(
+        "--compute_return_values",
+        type=bool,
+        default=True,
+        help="Set to False to avoid return value calculations",
+    )
+
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Reuse existing outputs and compute only missing results.",
+    )
+
     return parser

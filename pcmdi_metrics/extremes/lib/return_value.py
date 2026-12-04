@@ -390,7 +390,7 @@ def get_dataset_rv(
     cov_varname,
     return_period=20,
     maxes=True,
-    n_jobs=8,  # Conservative number of cores
+    n_jobs=16,  # Conservative number of cores
     norm=0,
 ):
     # Get the return value for a single model & realization

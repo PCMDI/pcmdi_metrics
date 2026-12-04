@@ -48,6 +48,24 @@ def latest_version_files(pattern):
     return sorted(path for path in matches if os.path.dirname(path) == chosen)
 
 
+def plots_complete(plot_dir, model, run, region, index, has_reference=False):
+    for season in ["ANN", "DJF", "MAM", "JJA", "SON"]:
+        base = os.path.join(
+            plot_dir,
+            f"{model}_{run}_{region}_{index}_{season}",
+        )
+
+        expected = [f"{base}.png"]
+
+        if has_reference:
+            expected += [f"{base}_diff.png", f"{base}_3panel.png"]
+
+        if not all(os.path.isfile(path) for path in expected):
+            return False
+
+    return True
+
+
 ##########
 # Set up
 ##########
@@ -95,6 +113,13 @@ shp_path = parameter.shp_path
 col = parameter.attribute
 region_name = parameter.region_name
 coords = parameter.coords
+compute_return_values = parameter.compute_return_values
+resume = parameter.resume
+
+print(resume)
+
+print(f"compute_return_values {compute_return_values}")
+print(f"compute_return_values type {type(compute_return_values)}")
 
 # Multiple-region configuration. For shapefiles, use region_name="all" to
 # analyze every distinct value in the `attribute` column, or supply comma-
@@ -326,6 +351,19 @@ obs = {}
 
 # Loop over models
 for model in model_loop_list:
+    # Check which block extremes metrics already exist
+    existing_results = {}
+
+    if resume and model != "Reference":
+        metrics_file = os.path.join(
+            metrics_output_path,
+            f"{model}_block_extremes_metrics.json",
+        )
+
+        if os.path.isfile(metrics_file):
+            with open(metrics_file) as f:
+                existing_results = json.load(f).get("RESULTS", {}).get(model, {})
+
     if model == "Reference":
         list_of_runs = [str(reference_data_set)]
     elif find_all_realizations:
@@ -346,6 +384,9 @@ for model in model_loop_list:
 
     # Loop over realizations
     for run in list_of_runs:
+        if model != "Reference":
+            if run not in metrics_dict["DIMENSIONS"]["realization"]:
+                metrics_dict["DIMENSIONS"]["realization"].append(run)
         # SFTLF
         sftlf_exists = True
         if run == reference_data_set:
@@ -390,7 +431,7 @@ for model in model_loop_list:
         else:
             units_adjust = ModUnitsAdjust
 
-        metrics_dict["RESULTS"][model][run] = {}
+        metrics_dict["RESULTS"][model][run] = existing_results.get(run, {}).copy()
 
         # Loop over variables - tasmax, tasmin, or pr
         for varname in variable_list:
@@ -418,13 +459,43 @@ for model in model_loop_list:
                 start_year = msyear
                 end_year = meyear
             yrs = [str(start_year), str(end_year)]  # for output file names
+            # Resume before discovering/opening daily files.
+            if varname in ("pr", "PRECT", "precip"):
+                indices = ["Rx1day", "Rx5day", "Rx1day_monthly"]
+            elif varname == "tasmax":
+                indices = ["TXx", "TXn", "TX_monthly"]
+            else:
+                indices = ["TNx", "TNn", "TN_monthly"]
+
+            existing_files = {
+                index: os.path.join(
+                    full_nc_dir,
+                    f"{model}_{run}_fullGrid_{index}_{'-'.join(yrs)}.nc",
+                )
+                for index in indices
+            }
+            reuse_blocks = resume and all(
+                os.path.isfile(path) for path in existing_files.values()
+            )
+
+            if reuse_blocks:
+                print(f"Skipping daily data loading: {model} {run}")
+                stats_dict = {
+                    index: xcdat.open_dataset(path)
+                    for index, path in existing_files.items()
+                }
+                # Land/region masks still need the spatial grid.
+                ds = stats_dict[indices[0]]
+            else:
+                stats_dict = {}
+
             # test_data_full_path = glob.glob(test_data_full_path)
             # test_data_full_path.sort()
             print(test_data_full_path)
 
-            if run == reference_data_set:
+            if not reuse_blocks and run == reference_data_set:
                 test_data_full_path = sorted(glob.glob(test_data_full_path))
-            else:
+            elif not reuse_blocks:
                 test_grids = ["gn", "gr", "gr1", "gr2", "g110", "g150"]
                 file_template = test_data_full_path
 
@@ -439,12 +510,12 @@ for model in model_loop_list:
                         print(f"Using grid {grid}")
                         break
 
-            if len(test_data_full_path) == 0:
+            if not reuse_blocks and len(test_data_full_path) == 0:
                 print("")
                 print("-----------------------")
                 print("Not found: model, run, variable:", model, run, varname)
                 continue
-            else:
+            elif not reuse_blocks:
                 print("")
                 print("-----------------------")
                 print("model, run, variable:", model, run, varname)
@@ -453,18 +524,20 @@ for model in model_loop_list:
                     print("  ", t)
 
             # Load and prep data
-            ds = utilities.load_dataset(test_data_full_path)
+            if not reuse_blocks:
+                ds = utilities.load_dataset(test_data_full_path)
 
             # One-off CMIP7 compatibility fix
             if (
-                model != "Reference"
+                not reuse_blocks
+                and model != "Reference"
                 and "CMIP7" in test_data_path
                 and varname in ("tasmax", "tasmin")
                 and "tas" in ds.data_vars
             ):
                 ds = ds.rename({"tas": varname})
 
-            if run == reference_data_set:
+            if not reuse_blocks and run == reference_data_set:
                 rename = {
                     old: new
                     for old, new in {
@@ -482,88 +555,91 @@ for model in model_loop_list:
             # Mask out Antarctica
             sftlf["sftlf"] = sftlf["sftlf"].where(sftlf.lat > -60)
 
-            # Get time slice if year parameters exist
-            if start_year is not None:
-                ds = utilities.slice_dataset(ds, start_year, end_year)
-            else:
-                # Get labels for start/end years from dataset
-                yrs = [str(int(ds.time.dt.year[0])), str(int(ds.time.dt.year[-1]))]
+            # Saved block fields have no daily time axis to process.
+            if not reuse_blocks:
+                if start_year is not None:
+                    ds = utilities.slice_dataset(ds, start_year, end_year)
+                else:
+                    yrs = [str(int(ds.time.dt.year[0])), str(int(ds.time.dt.year[-1]))]
 
-            if ds.time.encoding["calendar"] != "noleap" and exclude_leap:
-                ds = ds.convert_calendar("noleap")
+                if ds.time.encoding["calendar"] != "noleap" and exclude_leap:
+                    ds = ds.convert_calendar("noleap")
 
-            # This dict is going to hold results for just this run
-            stats_dict = {}
+            if not reuse_blocks:
+                # Generate all gridded temporal indices ONCE, then subset by region.
+                if varname == "tasmax":  # in ("tasmax", "tas"):
+                    TXx, TXn, TX_monthly = compute_metrics.temperature_indices(
+                        ds,
+                        varname,
+                        sftlf,
+                        units_adjust,
+                        dec_mode,
+                        drop_incomplete_djf,
+                        annual_strict,
+                    )
+                    stats_dict = {"TXx": TXx, "TXn": TXn, "TX_monthly": TX_monthly}
+                elif varname == "tasmin":
+                    TNx, TNn, TN_monthly = compute_metrics.temperature_indices(
+                        ds,
+                        varname,
+                        sftlf,
+                        units_adjust,
+                        dec_mode,
+                        drop_incomplete_djf,
+                        annual_strict,
+                    )
+                    stats_dict = {"TNx": TNx, "TNn": TNn, "TN_monthly": TN_monthly}
+                elif varname in ("pr", "PRECT", "precip"):
+                    if varname != "pr":
+                        ds = ds.rename({varname: "pr"})
+                    Rx1day, Rx5day, Rx1day_monthly = (
+                        compute_metrics.precipitation_indices(
+                            ds,
+                            sftlf,
+                            units_adjust,
+                            dec_mode,
+                            drop_incomplete_djf,
+                            annual_strict,
+                        )
+                    )
+                    for season in ["ANN", "DJF", "MAM", "JJA", "SON"]:
+                        Rx5day[season] = Rx5day[season] * 5
+                        units = Rx5day[season].attrs.get("units", "")
+                        if units.endswith("/day"):
+                            Rx5day[season].attrs["units"] = units.removesuffix("/day")
 
-            # Generate all gridded temporal indices ONCE, then subset by region.
-            if varname == "tasmax":  # in ("tasmax", "tas"):
-                TXx, TXn, TX_monthly = compute_metrics.temperature_indices(
-                    ds,
-                    varname,
-                    sftlf,
-                    units_adjust,
-                    dec_mode,
-                    drop_incomplete_djf,
-                    annual_strict,
-                )
-                stats_dict = {"TXx": TXx, "TXn": TXn, "TX_monthly": TX_monthly}
-            elif varname == "tasmin":
-                TNx, TNn, TN_monthly = compute_metrics.temperature_indices(
-                    ds,
-                    varname,
-                    sftlf,
-                    units_adjust,
-                    dec_mode,
-                    drop_incomplete_djf,
-                    annual_strict,
-                )
-                stats_dict = {"TNx": TNx, "TNn": TNn, "TN_monthly": TN_monthly}
-            elif varname in ("pr", "PRECT", "precip"):
-                if varname != "pr":
-                    ds = ds.rename({varname: "pr"})
-                Rx1day, Rx5day, Rx1day_monthly = compute_metrics.precipitation_indices(
-                    ds,
-                    sftlf,
-                    units_adjust,
-                    dec_mode,
-                    drop_incomplete_djf,
-                    annual_strict,
-                )
-                for season in ["ANN", "DJF", "MAM", "JJA", "SON"]:
-                    Rx5day[season] = Rx5day[season] * 5
-                    units = Rx5day[season].attrs.get("units", "")
-                    if units.endswith("/day"):
-                        Rx5day[season].attrs["units"] = units.removesuffix("/day")
+                    stats_dict = {
+                        "Rx1day": Rx1day,
+                        "Rx5day": Rx5day,
+                        "Rx1day_monthly": Rx1day_monthly,
+                    }
 
+                else:
+                    continue
+
+                # Time reductions can be lazy. Compute exactly once even when
+                # subsequent regional NetCDF writes are eager.
                 stats_dict = {
-                    "Rx1day": Rx1day,
-                    "Rx5day": Rx5day,
-                    "Rx1day_monthly": Rx1day_monthly,
+                    index: materialize_extremes(block)
+                    for index, block in stats_dict.items()
                 }
-
-            else:
-                continue
-
-            # Time reductions can be lazy. Compute exactly once even when
-            # subsequent regional NetCDF writes are eager.
-            stats_dict = {
-                index: materialize_extremes(block)
-                for index, block in stats_dict.items()
-            }
 
             # Store one unmasked (apart from the pre-existing sftlf land mask)
             # block file for each realization/index, for *one* GEV fit later.
             for index, block in stats_dict.items():
-                full_path = write_checked(
-                    block,
-                    model,
-                    run,
-                    "fullGrid",
-                    index,
-                    yrs,
-                    full_nc_dir,
-                    f"Full-grid seasonal block extrema for {index}",
-                )
+                if reuse_blocks:
+                    full_path = existing_files[index]
+                else:
+                    full_path = write_checked(
+                        block,
+                        model,
+                        run,
+                        "fullGrid",
+                        index,
+                        yrs,
+                        full_nc_dir,
+                        f"Full-grid seasonal block extrema for {index}",
+                    )
                 if "monthly" not in index:
                     full_block_files.setdefault((model, index), []).append(full_path)
                     full_block_by_run[(model, run, index)] = full_path
@@ -583,23 +659,45 @@ for model in model_loop_list:
                 for index, block in region_stats.items():
                     if nc_out:
                         description = f"Seasonal block extrema: {index} ({region})"
-                        path = write_checked(
-                            block,
-                            model,
-                            run,
-                            region,
-                            index,
-                            yrs,
+                        path = os.path.join(
                             nc_dir,
-                            description,
+                            f"{model}_{run}_{region}_{index}_{'-'.join(yrs)}.nc",
                         )
+
+                        if not resume or not os.path.isfile(path):
+                            path = write_checked(
+                                block,
+                                model,
+                                run,
+                                region,
+                                index,
+                                yrs,
+                                nc_dir,
+                                description,
+                            )
+                        else:
+                            print(f"Reusing regional block extrema: {path}")
                         block = xcdat.open_dataset(path)
                         region_stats[index] = block
                         if model == "Reference":
                             if "monthly" not in index:
                                 obs[region][index] = block
 
-                    if plots and "monthly" not in index:
+                    if (
+                        plots
+                        and "monthly" not in index
+                        and (
+                            not resume
+                            or not plots_complete(
+                                plot_dir_maps,
+                                model,
+                                run,
+                                region,
+                                index,
+                                has_reference=(model != "Reference"),
+                            )
+                        )
+                    ):
                         ref = (
                             obs.get(region, {}).get(index)
                             if model != "Reference"
@@ -621,6 +719,17 @@ for model in model_loop_list:
                         )
 
                 if model != "Reference":
+                    completed = all(
+                        index in metrics_dict["RESULTS"][model][run]
+                        and region in metrics_dict["RESULTS"][model][run][index]
+                        for index in region_stats
+                        if "monthly" not in index
+                    )
+
+                    if resume and completed:
+                        print(f"Reusing metrics: {model} {run} {region}")
+                        continue
+
                     print("Generating metrics for", region)
                     result = compute_metrics.metrics_json(
                         {
@@ -633,8 +742,6 @@ for model in model_loop_list:
                         regrid=regrid,
                     )
                     merge_region_results(metrics_dict["RESULTS"][model][run], result)
-                    if run not in metrics_dict["DIMENSIONS"]["realization"]:
-                        metrics_dict["DIMENSIONS"]["realization"].append(run)
 
     if model != "Reference":
         # Pull out metrics for just this model
@@ -685,194 +792,210 @@ if plots and (reference_data_path is not None):
     except Exception as e:
         print("Error. Could not create Taylor Diagram for ", outfile_template, ":")
         print(e)
-
-# Fit GEV exactly ONCE per model/index (across all its realizations).
-# Input files are full-grid block extrema, never region-specific NetCDFs.
-print("Generating full-grid return values (one fit per model/index).")
-rv_full_files = {}  # (model, index) -> (rv output path, realization key)
-for (model, stat), block_files in sorted(
-    full_block_files.items(),
-    key=lambda item: (item[0][0] != "Reference", item[0]),
-):
-    if model == "Reference" and cov_file is not None:
-        continue
-    if "monthly" in stat:
-        continue
-    block_files = sorted(block_files)
-    maxes = stat in ("TXx", "TNx", "Rx5day", "Rx1day")
-
-    # compute_rv_for_model names output Model_fullGrid_STAT_YEARS_return_value.nc
-    # compute_rv_from_file names Model_RUN_fullGrid_STAT_YEARS_return_value.nc
-    if len(block_files) > 1:
-        block_base = os.path.basename(block_files[0])
-        model_prefix, rest = block_base.split("_", 1)
-        # Remove only the realization; avoid fragile global str.replace().
-        candidate = os.path.join(
-            full_nc_dir,
-            f"{model_prefix}_{rest.split('_', 1)[1].removesuffix('.nc')}_return_value.nc",
-        )
-        rv_run = "all"
-    else:
-        candidate = block_files[0].removesuffix(".nc") + "_return_value.nc"
-        rv_run = os.path.basename(block_files[0]).split("_")[1]
-
-    # A stale fit from an earlier execution must not be reused after an
-    # input block file has been regenerated.
-    needs_fit = not os.path.exists(candidate) or any(
-        os.path.getmtime(p) > os.path.getmtime(candidate) for p in block_files
-    )
-    if needs_fit:
-        if len(block_files) > 1:
-            meta = return_value.compute_rv_for_model(
-                block_files,
-                cov_file,
-                cov_name,
-                full_nc_dir,
-                return_period,
-                meta,
-                maxes=maxes,
-                norm=norm,
-            )
-        else:
-            meta = return_value.compute_rv_from_file(
-                block_files,
-                cov_file,
-                cov_name,
-                full_nc_dir,
-                return_period,
-                meta,
-                maxes=maxes,
-                norm=norm,
-            )
-    else:
-        print("Reusing existing full-grid GEV fit:", candidate)
-
-    if os.path.exists(candidate):
-        rv_full_files[(model, stat)] = (candidate, rv_run)
-    else:
-        print("WARNING: no return-value file generated for", model, stat)
-
-rv_metrics_dict = compute_metrics.init_metrics_dict(
-    model_loop_list,
-    variable_list,
-    dec_mode,
-    drop_incomplete_djf,
-    annual_strict,
-    region_names[0],
-)
-rv_metrics_dict["DIMENSIONS"]["region"] = dict(metrics_dict["DIMENSIONS"]["region"])
-
-# Cache masked observations by region and index.
-regional_reference_rvs = {}
-regional_reference_blocks = {}
-if cov_file is None:
-    for (model, stat), (full_rv_path, rv_run) in sorted(
-        rv_full_files.items(),
+if compute_return_values:
+    # Fit GEV exactly ONCE per model/index (across all its realizations).
+    # Input files are full-grid block extrema, never region-specific NetCDFs.
+    print("Generating full-grid return values (one fit per model/index).")
+    rv_full_files = {}  # (model, index) -> (rv output path, realization key)
+    for (model, stat), block_files in sorted(
+        full_block_files.items(),
         key=lambda item: (item[0][0] != "Reference", item[0]),
     ):
-        print("Regionalizing return values:", model, stat)
-        full_rv = xcdat.open_dataset(full_rv_path)
-        # RVs for ensembles reference the first block realization, as before.
-        first_block_file = sorted(full_block_files[(model, stat)])[0]
-        full_bm = xcdat.open_dataset(first_block_file)
-        full_se_path = full_rv_path.replace("_return_value.nc", "_standard_error.nc")
-        full_se = (
-            xcdat.open_dataset(full_se_path) if os.path.exists(full_se_path) else None
+        if model == "Reference" and cov_file is not None:
+            continue
+        if "monthly" in stat:
+            continue
+        block_files = sorted(block_files)
+        maxes = stat in ("TXx", "TNx", "Rx5day", "Rx1day")
+
+        # compute_rv_for_model names output Model_fullGrid_STAT_YEARS_return_value.nc
+        # compute_rv_from_file names Model_RUN_fullGrid_STAT_YEARS_return_value.nc
+        if len(block_files) > 1:
+            block_base = os.path.basename(block_files[0])
+            model_prefix, rest = block_base.split("_", 1)
+            # Remove only the realization; avoid fragile global str.replace().
+            candidate = os.path.join(
+                full_nc_dir,
+                f"{model_prefix}_{rest.split('_', 1)[1].removesuffix('.nc')}_return_value.nc",
+            )
+            rv_run = "all"
+        else:
+            candidate = block_files[0].removesuffix(".nc") + "_return_value.nc"
+            rv_run = os.path.basename(block_files[0]).split("_")[1]
+
+        # A stale fit from an earlier execution must not be reused after an
+        # input block file has been regenerated.
+        needs_fit = not os.path.exists(candidate) or any(
+            os.path.getmtime(p) > os.path.getmtime(candidate) for p in block_files
         )
-        for region in region_names:
-            rv = mask_field(full_rv, region)
-            bm = mask_field(full_bm, region)
-            # NetCDF bounds/coords remain intact.
-            yrange = [
-                str(osyear if model == "Reference" else msyear),
-                str(oeyear if model == "Reference" else meyear),
-            ]
-            oyrange = [osyear, oeyear]
-
-            # Save regional gridded fitted RV and SE without refitting.
-            # Preserve input full-grid base name, replacing only fullGrid.
-            regional_rv_name = os.path.basename(full_rv_path).replace(
-                "_fullGrid_", f"_{region}_", 1
-            )
-            regional_rv_path = os.path.join(nc_dir, regional_rv_name)
-            utilities.write_netcdf_file(regional_rv_path, rv)
-            meta.update_data(
-                os.path.basename(regional_rv_path),
-                regional_rv_path,
-                "return_value",
-                f"{return_period}-year regional return value",
-            )
-            if full_se is not None:
-                regional_se = mask_field(full_se, region)
-                regional_se_path = regional_rv_path.replace(
-                    "_return_value.nc", "_standard_error.nc"
+        if needs_fit:
+            if len(block_files) > 1:
+                meta = return_value.compute_rv_for_model(
+                    block_files,
+                    cov_file,
+                    cov_name,
+                    full_nc_dir,
+                    return_period,
+                    meta,
+                    maxes=maxes,
+                    norm=norm,
                 )
-                utilities.write_netcdf_file(regional_se_path, regional_se)
+            else:
+                meta = return_value.compute_rv_from_file(
+                    block_files,
+                    cov_file,
+                    cov_name,
+                    full_nc_dir,
+                    return_period,
+                    meta,
+                    maxes=maxes,
+                    norm=norm,
+                )
+        else:
+            print("Reusing existing full-grid GEV fit:", candidate)
+
+        if os.path.exists(candidate):
+            rv_full_files[(model, stat)] = (candidate, rv_run)
+        else:
+            print("WARNING: no return-value file generated for", model, stat)
+
+    rv_metrics_dict = compute_metrics.init_metrics_dict(
+        model_loop_list,
+        variable_list,
+        dec_mode,
+        drop_incomplete_djf,
+        annual_strict,
+        region_names[0],
+    )
+    rv_metrics_dict["DIMENSIONS"]["region"] = dict(metrics_dict["DIMENSIONS"]["region"])
+
+    # Cache masked observations by region and index.
+    regional_reference_rvs = {}
+    regional_reference_blocks = {}
+    if cov_file is None:
+        for (model, stat), (full_rv_path, rv_run) in sorted(
+            rv_full_files.items(),
+            key=lambda item: (item[0][0] != "Reference", item[0]),
+        ):
+            print("Regionalizing return values:", model, stat)
+            full_rv = xcdat.open_dataset(full_rv_path)
+            # RVs for ensembles reference the first block realization, as before.
+            first_block_file = sorted(full_block_files[(model, stat)])[0]
+            full_bm = xcdat.open_dataset(first_block_file)
+            full_se_path = full_rv_path.replace(
+                "_return_value.nc", "_standard_error.nc"
+            )
+            full_se = (
+                xcdat.open_dataset(full_se_path)
+                if os.path.exists(full_se_path)
+                else None
+            )
+            for region in region_names:
+                rv = mask_field(full_rv, region)
+                bm = mask_field(full_bm, region)
+                # NetCDF bounds/coords remain intact.
+                yrange = [
+                    str(osyear if model == "Reference" else msyear),
+                    str(oeyear if model == "Reference" else meyear),
+                ]
+                oyrange = [osyear, oeyear]
+
+                # Save regional gridded fitted RV and SE without refitting.
+                # Preserve input full-grid base name, replacing only fullGrid.
+                regional_rv_name = os.path.basename(full_rv_path).replace(
+                    "_fullGrid_", f"_{region}_", 1
+                )
+                regional_rv_path = os.path.join(nc_dir, regional_rv_name)
+                utilities.write_netcdf_file(regional_rv_path, rv)
                 meta.update_data(
-                    os.path.basename(regional_se_path),
-                    regional_se_path,
-                    "standard_error",
-                    "Regional GEV return value standard error",
+                    os.path.basename(regional_rv_path),
+                    regional_rv_path,
+                    "return_value",
+                    f"{return_period}-year regional return value",
                 )
+                if full_se is not None:
+                    regional_se = mask_field(full_se, region)
+                    regional_se_path = regional_rv_path.replace(
+                        "_return_value.nc", "_standard_error.nc"
+                    )
+                    utilities.write_netcdf_file(regional_se_path, regional_se)
+                    meta.update_data(
+                        os.path.basename(regional_se_path),
+                        regional_se_path,
+                        "standard_error",
+                        "Regional GEV return value standard error",
+                    )
 
-            if model == "Reference":
-                regional_reference_rvs[(region, stat)] = rv
-                regional_reference_blocks[(region, stat)] = bm
-                continue
+                if model == "Reference":
+                    regional_reference_rvs[(region, stat)] = rv
+                    regional_reference_blocks[(region, stat)] = bm
+                    continue
 
-            refds = regional_reference_rvs.get((region, stat))
-            bm_ref = regional_reference_blocks.get((region, stat))
-            if plots:
-                try:
-                    meta = plot_extremes.make_maps(
-                        rv,
+                refds = regional_reference_rvs.get((region, stat))
+                bm_ref = regional_reference_blocks.get((region, stat))
+                if plots and (
+                    not resume
+                    or not plots_complete(
+                        plot_dir_maps,
                         model,
                         f"{rv_run}_return_value",
                         region,
                         stat,
-                        yrange,
-                        plot_dir_maps,
-                        f"{return_period}-year return value for {stat}",
-                        meta,
-                        ref_data=refds,
-                        ref_name=reference_data_set,
-                        obs_yrs=oyrange,
+                        has_reference=(refds is not None),
                     )
-                except Exception as exc:
-                    print("Could not plot RV", model, region, stat, exc)
+                ):
+                    try:
+                        meta = plot_extremes.make_maps(
+                            rv,
+                            model,
+                            f"{rv_run}_return_value",
+                            region,
+                            stat,
+                            yrange,
+                            plot_dir_maps,
+                            f"{return_period}-year return value for {stat}",
+                            meta,
+                            ref_data=refds,
+                            ref_name=reference_data_set,
+                            obs_yrs=oyrange,
+                        )
+                    except Exception as exc:
+                        print("Could not plot RV", model, region, stat, exc)
 
-            tmp = compute_metrics.metrics_json_return_value(
-                rv.copy(deep=True),
-                bm,
-                refds.copy(deep=True) if refds is not None else None,
-                bm_ref,
-                stat,
-                region=region,
-                regrid=regrid,
-            )
-            slot = (
-                rv_metrics_dict["RESULTS"].setdefault(model, {}).setdefault(rv_run, {})
-            )
-            merge_region_results(slot, tmp)
+                tmp = compute_metrics.metrics_json_return_value(
+                    rv.copy(deep=True),
+                    bm,
+                    refds.copy(deep=True) if refds is not None else None,
+                    bm_ref,
+                    stat,
+                    region=region,
+                    regrid=regrid,
+                )
+                slot = (
+                    rv_metrics_dict["RESULTS"]
+                    .setdefault(model, {})
+                    .setdefault(rv_run, {})
+                )
+                merge_region_results(slot, tmp)
 
-        full_rv.close()
-        full_bm.close()
-        if full_se is not None:
-            full_se.close()
+            full_rv.close()
+            full_bm.close()
+            if full_se is not None:
+                full_se.close()
 
-    rv_metrics_dict["DIMENSIONS"]["model"] = [
-        m for m in model_loop_list if m != "Reference"
-    ]
-    utilities.write_to_json(
-        metrics_output_path, "return_value_metrics.json", rv_metrics_dict
-    )
-    rv_fname = os.path.join(metrics_output_path, "return_value_metrics.json")
-    meta.update_metrics(
-        "All",
-        rv_fname,
-        "All results",
-        "Seasonal regional metrics for fitted return values",
-    )
+        rv_metrics_dict["DIMENSIONS"]["model"] = [
+            m for m in model_loop_list if m != "Reference"
+        ]
+        utilities.write_to_json(
+            metrics_output_path, "return_value_metrics.json", rv_metrics_dict
+        )
+        rv_fname = os.path.join(metrics_output_path, "return_value_metrics.json")
+        meta.update_metrics(
+            "All",
+            rv_fname,
+            "All results",
+            "Seasonal regional metrics for fitted return values",
+        )
 
 # Update and write metadata file
 try:
