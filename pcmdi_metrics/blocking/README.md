@@ -16,13 +16,17 @@ conda install -c conda-forge pcmdi_metrics
 ### With Blocking Support
 The blocking module requires TensorFlow 2.0+:
 
+**⚠️ IMPORTANT**: The pre-trained model requires **TensorFlow < 2.17**. TensorFlow 2.17+ removed support for the `groups` parameter used in the model file.
+
 ```bash
 # Option 1: Conda (recommended)
-conda install -c conda-forge pcmdi_metrics tensorflow>=2
+conda install -c conda-forge pcmdi_metrics 'tensorflow>=2.0,<2.17'
 
 # Option 2: Pip
-pip install pcmdi_metrics[blocking]
+pip install pcmdi_metrics 'tensorflow>=2.0,<2.17'
 ```
+
+**Note**: A new model file compatible with TensorFlow 2.17+ is planned for a future release.
 
 ### Pre-trained Model
 

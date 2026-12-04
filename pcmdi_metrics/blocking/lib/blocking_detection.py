@@ -231,52 +231,28 @@ def detect_blocking(
         print("Loading pre-trained model...")
     model_file = get_model_path(model_path)
 
-    # Custom objects for model loading (compatibility handling)
+    # Custom objects for model loading
     dependencies = {"jaccard_distance": jaccard_distance}
 
-    # Handle TensorFlow version compatibility for Conv2DTranspose 'groups' parameter
-    # Older TF versions used 'groups', newer versions don't support it
-    # Monkey-patch Conv2DTranspose temporarily to accept and ignore the parameter
+    # Load model
+    # Note: Requires TensorFlow < 2.17 (model uses 'groups' parameter removed in 2.17+)
     try:
         head_model = keras.models.load_model(model_file, custom_objects=dependencies)
     except (TypeError, ValueError) as e:
         error_str = str(e)
-        if ("groups" in error_str or "disconnected nodes" in error_str) and (
-            "Conv2DTranspose" in error_str or "Functional model" in error_str
-        ):
-            if verbose:
-                print("  Applying TensorFlow compatibility fix for model loading...")
-
-            # Monkey-patch approach: temporarily replace Conv2DTranspose
-            import keras.layers
-
-            # Save original class
-            OriginalConv2DTranspose = keras.layers.Conv2DTranspose
-
-            # Create patched version that accepts and discards 'groups'
-            class PatchedConv2DTranspose(OriginalConv2DTranspose):
-                def __init__(self, *args, **kwargs):
-                    # Remove 'groups' parameter if present
-                    kwargs.pop("groups", None)
-                    super().__init__(*args, **kwargs)
-
-            try:
-                # Replace in module
-                keras.layers.Conv2DTranspose = PatchedConv2DTranspose
-
-                # Also need to replace in convolutional submodule
-                import keras.layers.convolutional
-
-                keras.layers.convolutional.Conv2DTranspose = PatchedConv2DTranspose
-
-                # Load model with patched class
-                head_model = keras.models.load_model(
-                    model_file, custom_objects=dependencies
-                )
-            finally:
-                # Restore original class
-                keras.layers.Conv2DTranspose = OriginalConv2DTranspose
-                keras.layers.convolutional.Conv2DTranspose = OriginalConv2DTranspose
+        if "groups" in error_str and "Conv2DTranspose" in error_str:
+            # TensorFlow 2.17+ compatibility issue
+            raise RuntimeError(
+                "Model file incompatible with TensorFlow 2.17+.\n\n"
+                "The pre-trained model uses 'groups' parameter in Conv2DTranspose layers,\n"
+                "which was removed in TensorFlow 2.17.\n\n"
+                "Solution: Downgrade TensorFlow:\n"
+                "  conda install -c conda-forge 'tensorflow>=2.0,<2.17'\n"
+                "Or:\n"
+                "  pip install 'tensorflow>=2.0,<2.17'\n\n"
+                f"Current TensorFlow version: {keras.__version__}\n"
+                "See: pcmdi_metrics/blocking/README.md for details"
+            ) from e
         else:
             raise
 

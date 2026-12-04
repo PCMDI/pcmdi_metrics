@@ -30,6 +30,12 @@ dependencies:
     - pandas <3.0.0
     - six
     # ==================
+    # Blocking metrics (optional)
+    # ==================
+    - tensorflow >=2.0,<2.17  # Model incompatible with TensorFlow 2.17+
+    - h5py  # Required for model loading
+    - scipy  # Required for connected component analysis
+    # ==================
     # Testing
     # ==================
     - pre_commit >=3.2.2
